@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from env import ACT_DIM, EVAL_DISTANCE, OBS_DIM, PRIV_DIM, Env, scan_mode
+from env import ACT_DIM, EVAL_DISTANCE, OBS_DIM, PRIV_DIM, Env, scan_mode, sense_cfg
 from spiderbot_design import DEG, G, JOINTS, SERVOS, Design
 from symmetry import act_map, obs_map
 from terrain import Terrain, describe
@@ -28,6 +28,11 @@ DEVICE = "cuda" if torch.cuda.is_available() else "cpu"   # network on the GPU i
 N_ENVS, HORIZON = 4096, 24
 GAMMA, LAM, CLIP, ENT, EPOCHS, MINIBATCHES, KL_TARGET = 0.99, 0.95, 0.2, 0.003, 5, 4, 0.01
 MIN_STD = 0.15   # keep some exploration: the first recipe collapsed to 0.07 and stopped improving on steps
+
+
+def sense_of(net):
+    """The sensing configuration a policy was trained with."""
+    return getattr(net, "sense", None) or sense_cfg(scan_mode(net.obs_dim))
 
 
 def make_design(overrides: dict) -> Design:
@@ -104,17 +109,18 @@ def mirror_norm(x, norm, perm, sign):
     return (((x * s + m)[:, perm] * sign - m) / s).clamp(-5, 5)
 
 
-def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every=10, scan=True, mirror=1.0):
+def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every=10, scan=True, sense=None, mirror=1.0):
     """mirror: weight of a loss pulling actor(mirror(obs)) towards mirror(actor(obs)) for the left/right
     and front/back reflections of the robot. Without it a gait is learned for one direction only:
     reverse and one sidestep direction never appear. Blind policies only (the sensor looks forward)."""
     torch.manual_seed(seed)
     torch.set_num_threads(nthread)
-    env = Env(design, N_ENVS, Terrain(seed=seed), nthread=nthread, seed=seed, scan=scan)
+    env = Env(design, N_ENVS, Terrain(seed=seed), nthread=nthread, seed=seed, scan=scan, sense=sense)
     OBS_DIM = env.obs_dim
     net = ActorCritic(OBS_DIM).to(DEVICE)
+    net.sense = env.cfg
     opt = torch.optim.Adam(net.parameters(), lr=3e-4)
-    scan_part = slice(45, OBS_DIM)
+    scan_part = slice(env.fixed_from, OBS_DIM)
     norm_o, norm_c = Normalizer(OBS_DIM, scan_part), Normalizer(OBS_DIM + PRIV_DIM, scan_part)
     maps, np_maps = [], []
     for g in (("lr", "fb") if mirror > 0 and OBS_DIM == 45 else ()):
@@ -193,7 +199,7 @@ def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every
                   f"terrain level {row['level']:4.2f}  falls/1k {row['falls_per_1k_steps']:5.2f}  std {row['std']:.2f}", flush=True)
     out.mkdir(parents=True, exist_ok=True)
     net = net.cpu()
-    torch.save(dict(net=net.state_dict(), obs_mean=norm_o.mean, obs_var=norm_o.var), out / "policy.pt")
+    torch.save(dict(net=net.state_dict(), obs_mean=norm_o.mean, obs_var=norm_o.var, sense=env.cfg), out / "policy.pt")
     with open(out / "train.csv", "w") as f:
         f.write(",".join(rows[0]) + "\n" + "\n".join(",".join(f"{v:.5g}" for v in r.values()) for r in rows) + "\n")
     return net, norm_o
@@ -204,7 +210,7 @@ def evaluate(design: Design, net, norm_o, reps=48, nthread=20, seed=1):
     for one episode. Success = getting EVAL_DISTANCE away from the tile centre without falling."""
     ter = Terrain(seed=1000 + seed)   # different random rough/blocks tiles than in training
     n = len(ter.types) * ter.levels * reps
-    env = Env(design, n, ter, nthread=nthread, seed=seed, train=False, scan=scan_mode(net.obs_dim))
+    env = Env(design, n, ter, nthread=nthread, seed=seed, train=False, sense=sense_of(net))
     obs, _ = env.observe()
     active = np.ones(n, bool)
     success, far, t_reach = np.zeros(n, bool), np.zeros(n), np.full(n, np.nan)
@@ -272,7 +278,7 @@ def manoeuvres(design: Design, net, norm_o, reps=32, nthread=20, seed=2, seconds
     ter = Terrain(levels=3, types=("rough",), seed=2000 + seed)
     ter.h *= 2 / 7    # 3 levels would span the whole range; keep these to the first three of the usual eight
     cmds = np.repeat(np.array(list(MANOEUVRES.values()), float), reps, axis=0)
-    env = Env(design, len(cmds), ter, nthread=nthread, seed=seed, train=False, scan=scan_mode(net.obs_dim))
+    env = Env(design, len(cmds), ter, nthread=nthread, seed=seed, train=False, sense=sense_of(net))
     env.fixed_cmd = cmds
     env.cmd[:] = cmds
     obs, _ = env.observe()
@@ -299,21 +305,23 @@ def load(path: Path):
     dim = len(ck["obs_mean"])   # 45 = blind policy, 61 = with the range sensor
     net, norm = ActorCritic(dim), Normalizer(dim)
     net.load_state_dict(ck["net"])
+    net.sense = ck.get("sense") or sense_cfg(scan_mode(dim))
     norm.mean, norm.var = ck["obs_mean"], ck["obs_var"]
     return net, norm
 
 
-def run(name: str, overrides: dict, steps: float, nthread=20, seed=0, scan=True, mirror=1.0):
+def run(name: str, overrides: dict, steps: float, nthread=20, seed=0, scan=True, sense=None, mirror=1.0):
     out = RUNS / name
     if (out / "eval.json").exists():
         return json.loads((out / "eval.json").read_text())
     design = make_design(overrides)
     print(f"[{name}] {overrides or 'baseline'}  mass {design.total_mass * 1000:.0f} g, "
           f"hip height {design.stand_height * 1000:.0f} mm", flush=True)
-    net, norm = train(design, steps, out, nthread=nthread, seed=seed, scan=scan, mirror=mirror)
+    net, norm = train(design, steps, out, nthread=nthread, seed=seed, scan=scan, sense=sense, mirror=mirror)
     res = evaluate(design, net, norm, nthread=nthread)
     res["manoeuvres"] = manoeuvres(design, net, norm, nthread=nthread)
-    res["overrides"], res["steps"], res["scan"], res["mirror"], res["seed"] = overrides, steps, scan, mirror, seed
+    res["overrides"], res["steps"], res["scan"], res["sense"], res["seed"] = overrides, steps, scan, net.sense, seed
+    res["mirror"] = mirror
     (out / "eval.json").write_text(json.dumps(res, indent=1))
     print(f"[{name}] score {res['score']:.3f}  success {res['success']:.2f}  capability {res['capability']}", flush=True)
     return res
@@ -329,6 +337,8 @@ if __name__ == "__main__":
     ap.add_argument("--blind", action="store_true", help="train without the range sensor")
     ap.add_argument("--map", action="store_true", help="train with a perfect height map (upper bound, not a real sensor)")
     ap.add_argument("--mirror", type=float, default=1.0, help="mirror loss weight (blind policies), 0 = off")
+    ap.add_argument("--sense", nargs="*", default=[], help="sensing options, e.g. mode=tof tof_out=hz tof_every=1 (see env.SENSE)")
     args = ap.parse_args()
+    sense = dict(kv.split("=") for kv in args.sense)
     run(args.name, dict(kv.split("=") for kv in args.set), args.steps, args.threads, args.seed,
-        scan="map" if args.map else not args.blind, mirror=args.mirror)
+        scan="map" if args.map else not args.blind, sense=sense, mirror=args.mirror)

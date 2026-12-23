@@ -4,16 +4,16 @@
 """
 import json, sys
 import mujoco, numpy as np, torch
-from env import Env, scan_mode, quat_rotate_inv
+from env import Env, quat_rotate_inv
 from terrain import TYPES, Terrain
-from train import RUNS, design_of, load
+from train import RUNS, design_of, load, sense_of
 
 name, kind, level = sys.argv[1], sys.argv[2], int(sys.argv[3])
 run = RUNS / name
 design = design_of(run)
 net, norm = load(run)
 n = 64
-env = Env(design, n, Terrain(seed=1000), nthread=8, train=False, scan=scan_mode(net.obs_dim))
+env = Env(design, n, Terrain(seed=1000), nthread=8, train=False, sense=sense_of(net))
 env.kind[:] = TYPES.index(kind); env.level[:] = level
 env._reset(np.arange(n))
 m = env.models[0]; d = mujoco.MjData(m)

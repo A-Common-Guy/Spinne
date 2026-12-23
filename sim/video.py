@@ -13,9 +13,9 @@ import mujoco
 import numpy as np
 import torch
 
-from env import Env, scan_mode
+from env import Env
 from terrain import TYPES, Terrain, describe
-from train import RUNS, design_of, load
+from train import RUNS, design_of, load, sense_of
 
 DEFAULT = ["rough/5", "hill_up/3", "hill_down/6", "stairs_up/2", "stairs_down/5", "blocks/2"]
 
@@ -30,7 +30,7 @@ if __name__ == "__main__":
 
     run_dir = RUNS / args.name
     net, norm = load(run_dir)
-    env = Env(design_of(run_dir), 1, Terrain(seed=1000), nthread=1, train=False, n_variants=1, scan=scan_mode(net.obs_dim))
+    env = Env(design_of(run_dir), 1, Terrain(seed=1000), nthread=1, train=False, n_variants=1, sense=sense_of(net))
     model = env.models[0]
     model.vis.global_.offwidth, model.vis.global_.offheight = 960, 540
     data = mujoco.MjData(model)

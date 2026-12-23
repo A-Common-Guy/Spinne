@@ -56,6 +56,48 @@ SCAN_SCALE = 0.15         # m: the policy sees (range - range on flat ground) / 
 MAP_X, MAP_Y = np.arange(-0.20, 0.351, 0.05), np.arange(-0.15, 0.151, 0.075)
 MAP_DIM = len(MAP_X) * len(MAP_Y)
 
+# ---- lab/sight: configurable sensing. Every option has a default that reproduces the original modes.
+SENSE = dict(
+    mode=None,                      # None | "tof" | "map" | "mem"
+    hist=1,                         # sensor frames stacked into the observation (newest first)
+    lag=0,                          # the policy sees sensor frames this many readings late (latency)
+    phist=0, phist_stride=2,        # past proprioceptive frames (gravity, gyro, joints, speeds, action: 42 each)
+                                    # appended, at lags phist_stride, 2 * phist_stride, ... control steps
+    # perfect map (upper bound) and its ablations
+    map_x0=-0.20, map_x1=0.35, map_dx=0.05, map_y=0.15, map_ny=5,
+    map_noise=0.0,                  # m, independent per point and reading
+    map_bias=0.0,                   # m, one offset per reading shared by all points (body-height error)
+    map_every=1,                    # control steps between readings
+    map_rel=0,                      # 1: heights relative to the terrain under the body (no body-height info)
+    # time-of-flight sensor(s)
+    tof_n=SCAN_N, tof_fov=SCAN_FOV, tof_pitch=SCAN_PITCH, tof_x=-1.0, tof_z=SCAN_UP, tof_max=SCAN_MAX,
+    tof_every=SCAN_EVERY, tof_noise=1, tof_sub=1,   # tof_x < 0: front edge of the body; tof_sub: rays/side per zone, min
+    tof_drop="max",                 # a lost zone (2 % of readings): "max" reads max range (original), "hold" keeps the last
+    tof_out="range",                # "range": (r - r_flat) / SCAN_SCALE ; "hz": hit point x, y, z (gravity frame) + hit flag
+    tof2_n=0, tof2_fov=SCAN_FOV, tof2_pitch=90.0, tof2_x=0.0, tof2_z=-0.02,  # optional second sensor (tof2_n=0: none)
+    # egocentric height memory built from the ToF hits and odometry (mode="mem")
+    mem_cell=0.02, mem_size=96, mem_age=4.0, mem_splat=2,   # mem_splat: each hit also fills cells this many away  # raster cell (m), cells per side (ring buffer), forget after s
+    odo_scale=0.1, odo_walk=0.03, odo_yaw=0.02, odo_z=0.02,   # odometry error: per-episode scale (frac),
+                                    # xy random walk (m per sqrt(m) travelled), yaw drift (rad/s bias std),
+                                    # z random walk (m per sqrt(m) travelled)
+)
+
+
+def sense_cfg(scan=False, sense=None):
+    cfg = dict(SENSE)
+    cfg["mode"] = "tof" if scan is True else (scan or None)
+    if sense:
+        for k, v in sense.items():
+            if k not in cfg:
+                raise KeyError(k)
+            d = cfg[k]
+            if isinstance(v, str) and isinstance(d, (int, float)) and not isinstance(d, bool):
+                v = float(v) if isinstance(d, float) else int(float(v))
+            cfg[k] = v
+    if cfg["mode"] in ("none", "None", ""):
+        cfg["mode"] = None
+    return cfg
+
 
 def scan_mode(obs_dim):
     """Which sight a policy with this many inputs was trained with."""
@@ -79,24 +121,14 @@ def quat_rotate_inv(q, v):
 
 class Env:
     def __init__(self, design: Design, n_envs: int, terrain: Terrain, nthread=16, seed=0,
-                 n_variants=16, train=True, scan=False):
+                 n_variants=16, train=True, scan=False, sense=None):
         self.d, self.n, self.terrain, self.train = design, n_envs, terrain, train
-        self.mode = "tof" if scan is True else (scan or None)       # None, "tof" or "map"
-        self.use_scan = self.mode is not None
-        self.obs_dim = OBS_DIM + {None: 0, "tof": SCAN_DIM, "map": MAP_DIM}[self.mode]
-        gx, gy = np.meshgrid(MAP_X, MAP_Y, indexing="ij")
-        self.map_xy = np.stack([gx.ravel(), gy.ravel()], axis=1)
-        half = np.radians(SCAN_FOV) / 2
-        ang = (np.arange(SCAN_N) + 0.5) / SCAN_N * 2 * half - half        # zone centres
-        el, az = np.meshgrid(np.radians(SCAN_PITCH) + ang, ang, indexing="ij")
-        self.scan_dirs = np.stack([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), -np.sin(el)], axis=-1).reshape(-1, 3)
-        self.scan_pos = np.array([design.body_size[0] / 2, 0.0, SCAN_UP])
-        self.scan_t = np.arange(SCAN_STEP, SCAN_MAX + 1e-9, SCAN_STEP).astype(np.float32)
-        self.scan = np.full((n_envs, MAP_DIM if self.mode == 'map' else SCAN_DIM), SCAN_MAX, np.float32)
-        # what each zone reads standing level on flat ground: the policy is given the difference
-        self.scan_flat = np.minimum((design.stand_height + SCAN_UP) / np.maximum(-self.scan_dirs[:, 2], 1e-6), SCAN_MAX)
-        self.fixed_cmd = None     # benchmark: per-robot command instead of straight ahead
         self.rng = np.random.default_rng(seed)
+        self.cfg = cfg = sense_cfg(scan, sense)
+        self.mode = cfg["mode"]
+        self.use_scan = self.mode is not None
+        self._setup_sense(design, n_envs)
+        self.fixed_cmd = None     # benchmark: per-robot command instead of straight ahead
         base = mujoco.MjModel.from_xml_string(mjcf(design, terrain.spec()))
         terrain.fill(base)
         self.dt = base.opt.timestep * DECIMATION
@@ -166,6 +198,230 @@ class Env:
         if train:   # stagger episodes so resets do not arrive in one burst
             self.t = self.rng.integers(0, self.max_steps, n_envs)
 
+    # ------------------------------------------------------------------ sensing (lab/sight)
+    def _setup_sense(self, design, n):
+        cfg = self.cfg
+        xs = np.arange(cfg["map_x0"], cfg["map_x1"] + 1e-9, cfg["map_dx"]) if cfg["map_dx"] > 0 else np.array([cfg["map_x0"]])
+        ys = np.linspace(-cfg["map_y"], cfg["map_y"], cfg["map_ny"]) if cfg["map_ny"] > 1 else np.zeros(1)
+        gx, gy = np.meshgrid(xs, ys, indexing="ij")
+        self.map_xy = np.stack([gx.ravel(), gy.ravel()], axis=1)
+        self.sensors = []
+        for p in ("tof", "tof2"):
+            if cfg[f"{p}_n"] <= 0 or self.mode not in ("tof", "mem"):
+                continue
+            nz, sub = cfg[f"{p}_n"], cfg["tof_sub"]
+            half = np.radians(cfg[f"{p}_fov"]) / 2
+            ang = (np.arange(nz) + 0.5) / nz * 2 * half - half                       # zone centres
+            w = 2 * half / nz
+            off = ((np.arange(sub) + 0.5) / sub - 0.5) * w if sub > 1 else np.zeros(1)
+            el = np.radians(cfg[f"{p}_pitch"]) + ang[:, None, None, None] + off[None, None, :, None]
+            az = ang[None, :, None, None] + off[None, None, None, :]
+            el, az = np.broadcast_arrays(el, az)
+            dirs = np.stack([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), -np.sin(el)], axis=-1).reshape(nz * nz, sub * sub, 3)
+            elc, azc = np.meshgrid(np.radians(cfg[f"{p}_pitch"]) + ang, ang, indexing="ij")
+            cdir = np.stack([np.cos(elc) * np.cos(azc), np.cos(elc) * np.sin(azc), -np.sin(elc)], axis=-1).reshape(-1, 3)
+            x = design.body_size[0] / 2 if (p == "tof" and cfg["tof_x"] < 0) else cfg[f"{p}_x"]
+            pos = np.array([x, 0.0, cfg[f"{p}_z"]])
+            rmax = cfg["tof_max"]
+            # what each zone reads standing level on flat ground (centre ray, as the original model)
+            down = np.maximum(-cdir[:, 2], 1e-6)
+            flat = np.minimum((design.stand_height + pos[2]) / down, rmax)
+            self.sensors.append(dict(dirs=dirs, cdir=cdir, pos=pos, flat=flat, zones=nz * nz,
+                                     last=np.tile(flat, (n, 1)).astype(np.float32)))
+        self.scan_t = np.arange(SCAN_STEP, cfg["tof_max"] + 1e-9, SCAN_STEP).astype(np.float32)
+        zones = sum(s["zones"] for s in self.sensors)
+        if self.mode == "map":
+            frame = len(self.map_xy)
+        elif self.mode == "tof":
+            frame = zones * (1 if cfg["tof_out"] == "range" else 4)
+        elif self.mode == "mem":
+            frame = 2 * len(self.map_xy)
+        else:
+            frame = 0
+        self.frame_dim = frame
+        self.every = cfg["map_every"] if self.mode == "map" else cfg["tof_every"]
+        self.hist = np.zeros((n, cfg["hist"] + cfg["lag"], frame), np.float32)
+        self.fixed_from = OBS_DIM + 42 * cfg["phist"]      # inputs from here on are pre-scaled (not normalised)
+        self.obs_dim = self.fixed_from + (frame * cfg["hist"] if self.mode else 0)
+        self.pbuf = np.zeros((n, max(cfg["phist"] * cfg["phist_stride"], 1), 42), np.float32)
+        self.pfresh = np.ones(n, bool)                  # history not started yet (episode start)
+        if self.mode == "mem":
+            M = cfg["mem_size"]
+            self.mem_h = np.zeros((n, M, M), np.float32)
+            self.mem_t = np.full((n, M, M), -10 ** 6, np.int32)
+            self.odo = np.zeros((n, 4))            # x, y, yaw, z in the odometry frame
+            self.odo_err = np.zeros((n, 2))        # scale error, yaw-rate bias
+            self.prev_pose = np.zeros((n, 4))      # true x, y, yaw, z at the previous step
+            r = cfg["mem_splat"]
+            o = np.array([(i, j) for i in range(-r, r + 1) for j in range(-r, r + 1)])
+            self.mem_off = o[np.argsort((o ** 2).sum(1), kind="stable")]   # neighbours, nearest first
+
+    @staticmethod
+    def _pose(qpos):
+        rot = quat_matrix(qpos[:, 3:7])
+        return np.stack([qpos[:, 0], qpos[:, 1], np.arctan2(rot[:, 1, 0], rot[:, 0, 0]), qpos[:, 2]], axis=1), rot
+
+    def _tof(self, qpos, rot, s, idx=None):
+        """Range per zone (k, zones): closest of the zone's sub-rays, marched over the height map."""
+        origin = qpos[:, :3] + rot @ s["pos"]
+        nz, ns, _ = s["dirs"].shape
+        dirs = np.einsum("nij,kj->nki", rot, s["dirs"].reshape(-1, 3))           # (k, zones*sub, 3), world
+        t = self.scan_t
+        p = (origin[:, None, None, :] + dirs[:, :, None, :] * t[None, None, :, None]).astype(np.float32)
+        gap = p[..., 2] - self.terrain.height(p[..., 0], p[..., 1])               # > 0 above the ground
+        below = gap < 0
+        hit = below.any(axis=2)
+        i = np.clip(below.argmax(axis=2), 1, len(t) - 1)[..., None]
+        g0, g1 = np.take_along_axis(gap, i - 1, 2)[..., 0], np.take_along_axis(gap, i, 2)[..., 0]
+        frac = np.clip(g0 / np.maximum(g0 - g1, 1e-6), 0.0, 1.0)
+        rmax = self.cfg["tof_max"]
+        rng_m = np.where(hit, t[i[..., 0] - 1] + frac * SCAN_STEP, rmax)
+        rng_m = rng_m.reshape(len(qpos), nz, ns).min(axis=2)
+        if self.train and self.cfg["tof_noise"]:
+            a, b, drop = SCAN_NOISE
+            rng_m = rng_m + (a + b * rng_m) * self.rng.standard_normal(rng_m.shape)
+            lost = self.rng.random(rng_m.shape) < drop
+            if self.cfg["tof_drop"] == "hold" and idx is not None:     # firmware keeps the zone's last valid range
+                rng_m = np.where(lost, s["last"][idx], rng_m)
+            else:                                                     # original model: a lost zone reads max range
+                rng_m = np.where(lost, rmax, rng_m)
+        rng_m = np.clip(rng_m, 0.0, rmax)
+        if idx is not None:
+            s["last"][idx] = rng_m
+        return rng_m
+
+    def _tof_points(self, qpos, rot, idx):
+        """All zones of all sensors as points in the gravity-aligned body-yaw frame, relative to the body
+        centre, using the IMU attitude (with its error): (k, zones, 3) and a hit flag (k, zones)."""
+        yaw = np.arctan2(rot[:, 1, 0], rot[:, 0, 0])
+        c, s_ = np.cos(yaw), np.sin(yaw)
+        ryaw_t = np.zeros_like(rot)
+        ryaw_t[:, 0, 0], ryaw_t[:, 0, 1], ryaw_t[:, 1, 0], ryaw_t[:, 1, 1], ryaw_t[:, 2, 2] = c, s_, -s_, c, 1
+        tilt = ryaw_t @ rot                          # roll/pitch only
+        if self.train:                               # attitude-estimate error, ~1 deg
+            e = 0.02 * self.rng.standard_normal((len(idx), 2))
+            ex = np.zeros_like(rot)
+            ex[:, 0, 0] = ex[:, 1, 1] = ex[:, 2, 2] = 1
+            ex[:, 0, 2], ex[:, 2, 0], ex[:, 1, 2], ex[:, 2, 1] = e[:, 0], -e[:, 0], -e[:, 1], e[:, 1]
+            tilt = ex @ tilt
+        pts, hits = [], []
+        for s in self.sensors:
+            r = self._tof(qpos, rot, s, idx)
+            local = s["pos"][None, None, :] + s["cdir"][None] * r[..., None]          # body frame
+            pts.append(np.einsum("nij,nkj->nki", tilt, local))
+            hits.append(r < self.cfg["tof_max"] - 1e-6)
+        return np.concatenate(pts, 1), np.concatenate(hits, 1)
+
+    def _frame(self, idx):
+        """A new sensor reading for robots idx, scaled for the policy."""
+        cfg = self.cfg
+        qpos = self.state[idx, 1:1 + self.nq]
+        pose, rot = self._pose(qpos)
+        if self.mode == "map":   # height of the body above each map point, less the standing height
+            c, s_ = np.cos(pose[:, 2])[:, None], np.sin(pose[:, 2])[:, None]
+            x = qpos[:, :1] + c * self.map_xy[:, 0] - s_ * self.map_xy[:, 1]
+            y = qpos[:, 1:2] + s_ * self.map_xy[:, 0] + c * self.map_xy[:, 1]
+            h = self.terrain.height(x, y)
+            ref = self.terrain.height(qpos[:, 0], qpos[:, 1])[:, None] + self.d.stand_height if cfg["map_rel"] else qpos[:, 2:3]
+            v = ref - h - self.d.stand_height
+            if self.train and cfg["map_noise"] > 0:
+                v = v + cfg["map_noise"] * self.rng.standard_normal(v.shape)
+            if self.train and cfg["map_bias"] > 0:
+                v = v + cfg["map_bias"] * self.rng.standard_normal((len(idx), 1))
+            return np.clip(v / 0.1, -3, 3)
+        if self.mode == "tof" and cfg["tof_out"] == "range":
+            return np.concatenate([(self._tof(qpos, rot, s, idx) - s["flat"]) / SCAN_SCALE for s in self.sensors], 1)
+        pts, hit = self._tof_points(qpos, rot, idx)
+        if self.mode == "tof":   # "hz"
+            z = (pts[..., 2] + self.d.stand_height) / 0.1
+            return np.concatenate([pts[..., 0] / 0.3, pts[..., 1] / 0.3, np.clip(z, -3, 3), hit], 1)
+        self._mem_write(idx, pts, hit)
+        return None
+
+    def _odo_reset(self, idx):
+        qpos = self.state[idx, 1:1 + self.nq]
+        self.prev_pose[idx] = self._pose(qpos)[0]
+        self.odo[idx] = 0.0
+        cfg = self.cfg
+        self.odo_err[idx, 0] = cfg["odo_scale"] * self.rng.standard_normal(len(idx))   # also in the benchmark
+        self.odo_err[idx, 1] = cfg["odo_yaw"] * self.rng.standard_normal(len(idx))
+        self.mem_t[idx] = -10 ** 6
+
+    def _odo_step(self):
+        """Dead reckoning: the true body motion with a per-episode scale error, a random walk and a yaw-rate bias."""
+        cfg = self.cfg
+        pose = self._pose(self.state[:, 1:1 + self.nq])[0]
+        d = pose - self.prev_pose
+        d[:, 2] = (d[:, 2] + np.pi) % (2 * np.pi) - np.pi
+        c, s_ = np.cos(self.prev_pose[:, 2]), np.sin(self.prev_pose[:, 2])
+        bx, by = c * d[:, 0] + s_ * d[:, 1], -s_ * d[:, 0] + c * d[:, 1]            # body-yaw frame
+        dist = np.hypot(bx, by)
+        n = self.rng.standard_normal
+        k = 1 + self.odo_err[:, 0]
+        bx = bx * k + cfg["odo_walk"] * np.sqrt(dist) * n(self.n)
+        by = by * k + cfg["odo_walk"] * np.sqrt(dist) * n(self.n)
+        self.odo[:, 2] += d[:, 2] + self.odo_err[:, 1] * self.dt
+        c, s_ = np.cos(self.odo[:, 2]), np.sin(self.odo[:, 2])
+        self.odo[:, 0] += c * bx - s_ * by
+        self.odo[:, 1] += s_ * bx + c * by
+        self.odo[:, 3] += d[:, 3] + cfg["odo_z"] * np.sqrt(dist) * n(self.n)
+        self.prev_pose = pose
+
+    def _mem_write(self, idx, pts, hit):
+        cfg, M, cell = self.cfg, self.cfg["mem_size"], self.cfg["mem_cell"]
+        o = self.odo[idx]
+        c, s_ = np.cos(o[:, 2])[:, None], np.sin(o[:, 2])[:, None]
+        wx = o[:, :1] + c * pts[..., 0] - s_ * pts[..., 1]
+        wy = o[:, 1:2] + s_ * pts[..., 0] + c * pts[..., 1]
+        wz = o[:, 3:4] + pts[..., 2]
+        ix, iy = np.floor(wx / cell).astype(int), np.floor(wy / cell).astype(int)
+        h = hit.astype(bool)
+        e, ix, iy, wz = np.broadcast_to(idx[:, None], ix.shape)[h], ix[h], iy[h], wz[h]
+        tt = self.t[e]
+        flat_h, flat_t = self.mem_h.reshape(-1), self.mem_t.reshape(-1)
+        for dx, dy in self.mem_off[::-1]:          # splat each hit over its neighbourhood, nearest cell written last
+            k = e * M * M + ((ix + dx) % M) * M + (iy + dy) % M
+            flat_h[k] = wz
+            flat_t[k] = tt
+
+    def _mem_read(self):
+        """The memory sampled at the map grid around the body: (body height above the stored terrain - stand height)
+        / 0.1 and a known flag; unknown points read 0. Hits were splatted over +-mem_splat cells when written."""
+        cfg, M, cell = self.cfg, self.cfg["mem_size"], self.cfg["mem_cell"]
+        o = self.odo
+        c, s_ = np.cos(o[:, 2])[:, None], np.sin(o[:, 2])[:, None]
+        wx = o[:, :1] + c * self.map_xy[:, 0] - s_ * self.map_xy[:, 1]
+        wy = o[:, 1:2] + s_ * self.map_xy[:, 0] + c * self.map_xy[:, 1]
+        ix, iy = np.floor(wx / cell).astype(int) % M, np.floor(wy / cell).astype(int) % M
+        k = np.arange(self.n)[:, None] * M * M + ix * M + iy
+        val = self.mem_h.reshape(-1)[k]
+        known = self.t[:, None] - self.mem_t.reshape(-1)[k] <= int(cfg["mem_age"] / self.dt)
+        v = np.where(known, np.clip((o[:, 3:4] - val - self.d.stand_height) / 0.1, -3, 3), 0.0)
+        return np.concatenate([v, known], 1).astype(np.float32)
+
+    def _scan(self, idx):
+        """New sensor frame for robots idx, pushed into their history."""
+        if len(idx) == 0:
+            return
+        f = self._frame(idx)
+        if f is None:
+            return
+        self.hist[idx, 1:] = self.hist[idx, :-1]
+        self.hist[idx, 0] = f
+
+    def _sense_reset(self, idx):
+        if self.mode == "mem":
+            self._odo_reset(idx)
+        self.hist[idx] = 0.0
+        self._scan(idx)
+        if self.mode != "mem":
+            self.hist[idx] = self.hist[idx, :1]        # fill the history with the first frame
+
+    def _sense_obs(self):
+        if self.mode == "mem":
+            return self._mem_read()
+        return self.hist[:, self.cfg["lag"]:].reshape(self.n, -1)
+
     # ------------------------------------------------------------------ helpers
     def _sample_cmd(self, idx):
         k = len(idx)
@@ -213,38 +469,10 @@ class Env:
         # ones that drive the terrain curriculum
         self.turning[idx] = (self.rng.random(k) < 0.4) if self.train else False
         self._sample_cmd(idx)
+        if hasattr(self, "pfresh"):
+            self.pfresh[idx] = True
         if self.use_scan:
-            self._scan(idx)
-
-    def _scan(self, idx):
-        """Refresh the range readings of robots idx by marching each zone's centre ray over the height map."""
-        if len(idx) == 0:
-            return
-        qpos = self.state[idx, 1:1 + self.nq]
-        rot = quat_matrix(qpos[:, 3:7])
-        if self.mode == "map":   # height of the body above each map point, less the standing height
-            yaw = np.arctan2(rot[:, 1, 0], rot[:, 0, 0])
-            c, s_ = np.cos(yaw)[:, None], np.sin(yaw)[:, None]
-            x = qpos[:, :1] + c * self.map_xy[:, 0] - s_ * self.map_xy[:, 1]
-            y = qpos[:, 1:2] + s_ * self.map_xy[:, 0] + c * self.map_xy[:, 1]
-            self.scan[idx] = np.clip((qpos[:, 2:3] - self.terrain.height(x, y) - self.d.stand_height) / 0.1, -3, 3)
-            return
-        origin = qpos[:, :3] + rot @ self.scan_pos
-        dirs = np.einsum("nij,kj->nki", rot, self.scan_dirs)                       # (k, zones, 3), world
-        t = self.scan_t
-        p = (origin[:, None, None, :] + dirs[:, :, None, :] * t[None, None, :, None]).astype(np.float32)
-        gap = p[..., 2] - self.terrain.height(p[..., 0], p[..., 1])                # > 0 above the ground
-        below = gap < 0
-        hit = below.any(axis=2)
-        i = np.clip(below.argmax(axis=2), 1, len(t) - 1)[..., None]
-        g0, g1 = np.take_along_axis(gap, i - 1, 2)[..., 0], np.take_along_axis(gap, i, 2)[..., 0]
-        frac = np.clip(g0 / np.maximum(g0 - g1, 1e-6), 0.0, 1.0)                   # where between the two samples
-        rng_m = np.where(hit, t[i[..., 0] - 1] + frac * SCAN_STEP, SCAN_MAX)
-        if self.train:
-            a, b, drop = SCAN_NOISE
-            rng_m = rng_m + (a + b * rng_m) * self.rng.standard_normal(rng_m.shape)
-            rng_m = np.where(self.rng.random(rng_m.shape) < drop, SCAN_MAX, rng_m)
-        self.scan[idx] = np.clip(rng_m, 0.0, SCAN_MAX)
+            self._sense_reset(idx)
 
     def _split(self):
         qpos = self.state[:, 1:1 + self.nq]
@@ -261,8 +489,18 @@ class Env:
             gyro = gyro + NOISE["gyro"] * n(gyro.shape)
             jp = jp + NOISE["qpos"] * n(jp.shape)
             jv = jv + NOISE["qvel"] * n(jv.shape)
-        obs = np.concatenate([grav, gyro, jp, jv, self.last_action, self.cmd]
-                             + ([self.scan if self.mode == 'map' else (self.scan - self.scan_flat) / SCAN_SCALE] if self.use_scan else []), axis=1)
+        cur = np.concatenate([grav, gyro, jp, jv, self.last_action], axis=1).astype(np.float32)
+        past = []
+        k = self.cfg["phist"]
+        if k:
+            st = self.cfg["phist_stride"]
+            self.pbuf[self.pfresh] = cur[self.pfresh][:, None]
+            self.pfresh[:] = False
+            past = [self.pbuf[:, st * j - 1].copy() for j in range(1, k + 1)]     # pbuf[:, 0] = previous step
+            self.pbuf[:, 1:] = self.pbuf[:, :-1]
+            self.pbuf[:, 0] = cur
+        obs = np.concatenate([cur, self.cmd] + past
+                             + ([self._sense_obs()] if self.use_scan else []), axis=1)
         v_body = quat_rotate_inv(qpos[:, 3:7], qvel[:, :3])
         height = qpos[:, 2] - self.terrain.height(qpos[:, 0], qpos[:, 1])
         priv = np.concatenate([v_body, height[:, None]], axis=1)   # critic only
@@ -346,9 +584,10 @@ class Env:
                 top = lvl >= self.terrain.levels
                 lvl[top] = self.rng.integers(0, self.terrain.levels, top.sum())
                 self.level[idx] = np.clip(lvl, 0, self.terrain.levels - 1)
+        if self.mode == "mem":
+            self._odo_step()              # before the resets, which restart the odometry of their robots
         self._reset(np.flatnonzero(done))
-        if self.use_scan:   # each robot reads its sensor every SCAN_EVERY steps, staggered across robots
-            every = 1 if self.mode == 'map' else SCAN_EVERY
-            self._scan(np.flatnonzero(((self.t + np.arange(self.n)) % every == 0) & ~done))
+        if self.use_scan:   # each robot reads its sensor every `every` steps, staggered across robots
+            self._scan(np.flatnonzero(((self.t + np.arange(self.n)) % self.every == 0) & ~done))
         obs, priv = self.observe()
         return obs, priv, rew.astype(np.float32), done, timeout, info

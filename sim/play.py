@@ -25,9 +25,9 @@ import mujoco.viewer
 import numpy as np
 import torch
 
-from env import Env, scan_mode
+from env import Env
 from terrain import TYPES, Terrain, describe
-from train import RUNS, design_of, load
+from train import RUNS, design_of, load, sense_of
 
 UP, DOWN, LEFT, RIGHT, ENTER, PGUP, PGDN, HOME, END, DELETE, COMMA, PERIOD = (
     265, 264, 263, 262, 257, 266, 267, 268, 269, 261, 44, 46)
@@ -46,7 +46,7 @@ if __name__ == "__main__":
     run_dir = RUNS / args.name
     net, norm = load(run_dir)
     ter = Terrain(seed=1)
-    env = Env(design_of(run_dir), 1, ter, nthread=1, train=False, n_variants=1, scan=scan_mode(net.obs_dim))
+    env = Env(design_of(run_dir), 1, ter, nthread=1, train=False, n_variants=1, sense=sense_of(net))
     model = env.models[0]
     data = mujoco.MjData(model)
     spec = mujoco.mjtState.mjSTATE_FULLPHYSICS
