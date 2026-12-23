@@ -21,7 +21,7 @@ from mujoco import rollout
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from spiderbot_design import KNEE_RANGE, PITCH_RANGE, YAW_RANGE, Design, mjcf  # noqa: E402
-from terrain import Terrain  # noqa: E402
+from terrain import PLATFORM, Terrain  # noqa: E402
 
 DECIMATION = 5            # physics steps (4 ms) per control step -> 50 Hz
 ACTION_SCALE = 0.5        # rad
@@ -36,8 +36,6 @@ REW = dict(track=3.0, lin_z=-2.0, ang_xy=-0.05, tilt=-0.5, torque=-0.02,
            action_rate=-0.01, air_time=0.25, alive=0.2, clearance=-1.0, belly=-0.5)
 SIGMA_LIN, SIGMA_ANG = 0.008, 0.10
 YAW_FILTER = 0.1          # the turn-rate reward uses a ~0.2 s average, so the gait's own wobble is not punished
-BACKWARD = (20.0, 2.0)    # penalty per m/s and per rad/s of moving against the command: surging the body forward
-                          # and snapping it back matched the commanded speed most of the time without going anywhere
 CLEARANCE = 0.045         # m: a foot moving sideways lower than this is penalised (blind robots must step high)
 BELLY = 0.03              # m: hip height above the ground below which the chassis is dragging
 NOISE = dict(gravity=0.03, gyro=0.1, qpos=0.01, qvel=0.3)
@@ -199,7 +197,7 @@ class Env:
         s = self.state[idx]
         s[:] = 0.0
         s[:, 1], s[:, 2] = x, y
-        s[:, 3] = self.terrain.height_max(x, y) + self.d.stand_height + 0.02
+        s[:, 3] = self.terrain.height_max(x, y, 0.25 if self.train else 0.15) + self.d.stand_height + 0.02
         s[:, 4], s[:, 7] = np.cos(yaw / 2), np.sin(yaw / 2)
         s[:, 8:8 + ACT_DIM] = np.clip(self.default + self.rng.uniform(-0.1, 0.1, (k, ACT_DIM)), self.lo, self.hi)
         self.state[idx] = s
@@ -306,17 +304,12 @@ class Env:
         self.air = np.where(touch, 0.0, self.air + self.dt)
         # penalise the share of each servo's capacity in use (scaled so the STS3215 weight is unchanged)
         self.wz += YAW_FILTER * (qvel[:, 5] - self.wz)
-        speed = np.linalg.norm(self.cmd[:, :2], axis=1)
-        along = (v_body[:, :2] * self.cmd[:, :2]).sum(axis=1) / np.maximum(speed, 1e-6)
-        against = (BACKWARD[0] * np.maximum(-along, 0.0) * (speed > 0.03)
-                   + BACKWARD[1] * np.maximum(-qvel[:, 5] * np.sign(self.cmd[:, 2]), 0.0) * (np.abs(self.cmd[:, 2]) > 0.2))
         tq2 = ((torque * (2.942 / self.d.servo.stall)) ** 2).mean(axis=1).sum(axis=1)
         r = REW
         # one tracking term, the product of the linear and the turning match: standing still only
         # pays when standing is what was asked (as a sum, "never move" was a comfortable optimum)
         rew = (r["track"] * np.exp(-((self.cmd[:, :2] - v_body[:, :2]) ** 2).sum(axis=1) / SIGMA_LIN
                                    - (self.cmd[:, 2] - self.wz) ** 2 / SIGMA_ANG)
-               - against
                + r["lin_z"] * v_body[:, 2] ** 2
                + r["ang_xy"] * (qvel[:, 3:5] ** 2).sum(axis=1)
                + r["tilt"] * (grav[:, :2] ** 2).sum(axis=1)
@@ -344,8 +337,11 @@ class Env:
             idx = np.flatnonzero(done & ~self.turning)
             if len(idx):   # curriculum: got well away from the start -> harder tile, barely moved -> easier
                 goal = np.minimum(0.5 * np.linalg.norm(self.cmd[idx, :2], axis=1) * EPISODE_S, 1.0)
-                up = self.far[idx] > goal
-                down = (self.far[idx] < 0.5 * goal) & ~up
+                # only distance covered beyond the flat start platform counts, so a robot that
+                # cannot leave it is moved down instead of staying parked on a level it cannot do
+                far, goal = self.far[idx] - PLATFORM, np.minimum(goal, 0.8)
+                up = far > goal
+                down = (far < 0.5 * goal) & ~up
                 lvl = self.level[idx] + up.astype(int) - down.astype(int)
                 top = lvl >= self.terrain.levels
                 lvl[top] = self.rng.integers(0, self.terrain.levels, top.sum())

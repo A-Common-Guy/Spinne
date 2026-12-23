@@ -19,6 +19,7 @@ from torch import nn
 
 from env import ACT_DIM, EVAL_DISTANCE, OBS_DIM, PRIV_DIM, Env, scan_mode
 from spiderbot_design import DEG, G, JOINTS, SERVOS, Design
+from symmetry import act_map, obs_map
 from terrain import Terrain, describe
 
 RUNS = Path(__file__).resolve().parent / "runs"
@@ -96,7 +97,17 @@ def design_of(run_dir) -> Design:
     return make_design(servo).replace(**geometry)
 
 
-def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every=10, scan=True):
+def mirror_norm(x, norm, perm, sign):
+    """Mirror a batch of normalised inputs: undo the normalisation, mirror, normalise again."""
+    m = torch.as_tensor(norm.mean, device=x.device)[:x.shape[1]]
+    s = torch.sqrt(torch.as_tensor(norm.var, device=x.device)[:x.shape[1]] + 1e-8)
+    return (((x * s + m)[:, perm] * sign - m) / s).clamp(-5, 5)
+
+
+def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every=10, scan=True, mirror=1.0):
+    """mirror: weight of a loss pulling actor(mirror(obs)) towards mirror(actor(obs)) for the left/right
+    and front/back reflections of the robot. Without it a gait is learned for one direction only:
+    reverse and one sidestep direction never appear. Blind policies only (the sensor looks forward)."""
     torch.manual_seed(seed)
     torch.set_num_threads(nthread)
     env = Env(design, N_ENVS, Terrain(seed=seed), nthread=nthread, seed=seed, scan=scan)
@@ -105,6 +116,11 @@ def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every
     opt = torch.optim.Adam(net.parameters(), lr=3e-4)
     scan_part = slice(45, OBS_DIM)
     norm_o, norm_c = Normalizer(OBS_DIM, scan_part), Normalizer(OBS_DIM + PRIV_DIM, scan_part)
+    maps, np_maps = [], []
+    for g in (("lr", "fb") if mirror > 0 and OBS_DIM == 45 else ()):
+        (po, so), (pa, sa) = obs_map(g, OBS_DIM, critic=True), act_map(g)
+        np_maps.append((po[:OBS_DIM], so[:OBS_DIM], po, so))
+        maps.append(tuple(torch.as_tensor(x, device=DEVICE) for x in (po[:OBS_DIM], so[:OBS_DIM], pa, sa)))
     obs, priv = env.observe()
     iters = int(steps / (N_ENVS * HORIZON))
     T, N = HORIZON, N_ENVS
@@ -116,8 +132,9 @@ def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every
         falls = 0
         for t in range(T):
             cobs = np.concatenate([obs, priv], axis=1)
-            norm_o.update(obs)
-            norm_c.update(cobs)
+            # mirrored copies keep the input statistics symmetric
+            norm_o.update(np.concatenate([obs] + [obs[:, p[0]] * p[1] for p in np_maps]))
+            norm_c.update(np.concatenate([cobs] + [cobs[:, p[2]] * p[3] for p in np_maps]))
             o, c = norm_o(obs), norm_c(cobs)
             with torch.no_grad():
                 dist = net.dist(torch.from_numpy(o).to(DEVICE))
@@ -152,6 +169,11 @@ def train(design: Design, steps: float, out: Path, nthread=20, seed=0, log_every
                 v_clip = v_t[idx] + (v - v_t[idx]).clamp(-CLIP, CLIP)
                 v_loss = torch.max((v - ret_t[idx]) ** 2, (v_clip - ret_t[idx]) ** 2).mean()
                 loss = pi_loss + 1.0 * v_loss - ENT * dist.entropy().sum(-1).mean()
+                if maps:
+                    mu = net.actor(o_t[idx]).detach()
+                    for po, so, pa, sa in maps:
+                        mu_m = net.actor(mirror_norm(o_t[idx], norm_o, po, so))
+                        loss = loss + mirror * ((mu_m - mu[:, pa] * sa) ** 2).mean()
                 opt.zero_grad()
                 loss.backward()
                 nn.utils.clip_grad_norm_(net.parameters(), 1.0)
@@ -281,17 +303,17 @@ def load(path: Path):
     return net, norm
 
 
-def run(name: str, overrides: dict, steps: float, nthread=20, seed=0, scan=True):
+def run(name: str, overrides: dict, steps: float, nthread=20, seed=0, scan=True, mirror=1.0):
     out = RUNS / name
     if (out / "eval.json").exists():
         return json.loads((out / "eval.json").read_text())
     design = make_design(overrides)
     print(f"[{name}] {overrides or 'baseline'}  mass {design.total_mass * 1000:.0f} g, "
           f"hip height {design.stand_height * 1000:.0f} mm", flush=True)
-    net, norm = train(design, steps, out, nthread=nthread, seed=seed, scan=scan)
+    net, norm = train(design, steps, out, nthread=nthread, seed=seed, scan=scan, mirror=mirror)
     res = evaluate(design, net, norm, nthread=nthread)
     res["manoeuvres"] = manoeuvres(design, net, norm, nthread=nthread)
-    res["overrides"], res["steps"], res["scan"] = overrides, steps, scan
+    res["overrides"], res["steps"], res["scan"], res["mirror"], res["seed"] = overrides, steps, scan, mirror, seed
     (out / "eval.json").write_text(json.dumps(res, indent=1))
     print(f"[{name}] score {res['score']:.3f}  success {res['success']:.2f}  capability {res['capability']}", flush=True)
     return res
@@ -306,5 +328,7 @@ if __name__ == "__main__":
     ap.add_argument("--set", nargs="*", default=[], help="design overrides, e.g. tibia=0.12 stand_knee_deg=100")
     ap.add_argument("--blind", action="store_true", help="train without the range sensor")
     ap.add_argument("--map", action="store_true", help="train with a perfect height map (upper bound, not a real sensor)")
+    ap.add_argument("--mirror", type=float, default=1.0, help="mirror loss weight (blind policies), 0 = off")
     args = ap.parse_args()
-    run(args.name, dict(kv.split("=") for kv in args.set), args.steps, args.threads, args.seed, scan="map" if args.map else not args.blind)
+    run(args.name, dict(kv.split("=") for kv in args.set), args.steps, args.threads, args.seed,
+        scan="map" if args.map else not args.blind, mirror=args.mirror)
