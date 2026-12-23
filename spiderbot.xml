@@ -1,0 +1,147 @@
+<mujoco model="spiderbot">
+  <compiler angle="radian" autolimits="true"/>
+  <option timestep="0.004" integrator="implicitfast" cone="elliptic" impratio="10"/>
+  <default>
+    <joint damping="0.04" armature="0.028" frictionloss="0.14" actuatorfrcrange="-2.942 2.942"/>
+    <position kp="17.7" forcerange="-6.4 6.4" inheritrange="1"/>
+    <geom friction="0.8 0.005 0.0001" rgba="0.9 0.45 0.1 1"/>
+    <default class="emf"><velocity kv="1.22" ctrlrange="-1 1" forcelimited="false"/></default>
+    <default class="mass"><geom contype="0" conaffinity="0" rgba="0.2 0.2 0.2 1"/></default>
+    <default class="collide"><geom contype="0" conaffinity="1"/></default>
+    <default class="terrain"><geom contype="1" conaffinity="0" rgba="0.55 0.55 0.5 1"/></default>
+  </default>
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1" directional="true"/>
+    <geom name="floor" class="terrain" type="plane" size="3 3 0.1"/>
+    <body name="base" pos="0 0 0.0941">
+      <freejoint/>
+      <geom name="chassis" class="collide" type="box" size="0.0610 0.0474 0.0185" mass="0.26"/>
+      <site name="imu" pos="0.0 0.0 0.01" size="0.004" rgba="0 0.6 1 1"/>
+      <geom class="mass" type="box" size="0.0227 0.0124 0.0159" pos="0.0525 0.0350 0" mass="0.055"/>
+      <body name="FL_coxa" pos="0.0650 0.0350 0" euler="0 0 0.78540">
+        <joint name="FL_hip_yaw" axis="0 0 1" range="-0.7854 0.7854"/>
+        <geom class="mass" type="box" size="0.013 0.02 0.02" pos="0.022 0 0" mass="0.021"/>
+        <geom class="collide" type="box" size="0.0124 0.0159 0.0227" pos="0.04575 0 -0.0075" mass="0.055"/>
+        <body name="FL_femur" pos="0.04575 0 -0.02">
+          <joint name="FL_hip_pitch" axis="0 1 0" range="-1.5708 1.0472"/>
+          <geom class="collide" type="box" size="0.0364 0.025 0.0126" pos="0.0264 0 0" mass="0.0390"/>
+          <geom class="collide" type="box" size="0.0227 0.0159 0.0124" pos="0.0925 0 0" mass="0.055"/>
+          <body name="FL_tibia" pos="0.105 0 0">
+            <joint name="FL_knee" axis="0 1 0" range="0.0000 2.6180"/>
+            <geom class="mass" type="sphere" size="0.012" pos="0.0044 0 0.0156" mass="0.016"/>
+            <geom class="collide" type="capsule" size="0.005" fromto="0.0005 0 0.0279 0.1 0 0" mass="0.0045" rgba="0.05 0.05 0.05 1"/>
+            <geom name="FL_foot" class="collide" type="sphere" pos="0.1 0 0" size="0.008" mass="0.003" rgba="0.1 0.1 0.1 1"/>
+            <site name="FL_foot" pos="0.1 0 0" size="0.011"/>
+          </body>
+        </body>
+      </body>
+      <geom class="mass" type="box" size="0.0227 0.0124 0.0159" pos="0.0525 -0.0350 0" mass="0.055"/>
+      <body name="FR_coxa" pos="0.0650 -0.0350 0" euler="0 0 -0.78540">
+        <joint name="FR_hip_yaw" axis="0 0 1" range="-0.7854 0.7854"/>
+        <geom class="mass" type="box" size="0.013 0.02 0.02" pos="0.022 0 0" mass="0.021"/>
+        <geom class="collide" type="box" size="0.0124 0.0159 0.0227" pos="0.04575 0 -0.0075" mass="0.055"/>
+        <body name="FR_femur" pos="0.04575 0 -0.02">
+          <joint name="FR_hip_pitch" axis="0 1 0" range="-1.5708 1.0472"/>
+          <geom class="collide" type="box" size="0.0364 0.025 0.0126" pos="0.0264 0 0" mass="0.0390"/>
+          <geom class="collide" type="box" size="0.0227 0.0159 0.0124" pos="0.0925 0 0" mass="0.055"/>
+          <body name="FR_tibia" pos="0.105 0 0">
+            <joint name="FR_knee" axis="0 1 0" range="0.0000 2.6180"/>
+            <geom class="mass" type="sphere" size="0.012" pos="0.0044 0 0.0156" mass="0.016"/>
+            <geom class="collide" type="capsule" size="0.005" fromto="0.0005 0 0.0279 0.1 0 0" mass="0.0045" rgba="0.05 0.05 0.05 1"/>
+            <geom name="FR_foot" class="collide" type="sphere" pos="0.1 0 0" size="0.008" mass="0.003" rgba="0.1 0.1 0.1 1"/>
+            <site name="FR_foot" pos="0.1 0 0" size="0.011"/>
+          </body>
+        </body>
+      </body>
+      <geom class="mass" type="box" size="0.0227 0.0124 0.0159" pos="-0.0525 0.0350 0" mass="0.055"/>
+      <body name="RL_coxa" pos="-0.0650 0.0350 0" euler="0 0 2.35619">
+        <joint name="RL_hip_yaw" axis="0 0 1" range="-0.7854 0.7854"/>
+        <geom class="mass" type="box" size="0.013 0.02 0.02" pos="0.022 0 0" mass="0.021"/>
+        <geom class="collide" type="box" size="0.0124 0.0159 0.0227" pos="0.04575 0 -0.0075" mass="0.055"/>
+        <body name="RL_femur" pos="0.04575 0 -0.02">
+          <joint name="RL_hip_pitch" axis="0 1 0" range="-1.5708 1.0472"/>
+          <geom class="collide" type="box" size="0.0364 0.025 0.0126" pos="0.0264 0 0" mass="0.0390"/>
+          <geom class="collide" type="box" size="0.0227 0.0159 0.0124" pos="0.0925 0 0" mass="0.055"/>
+          <body name="RL_tibia" pos="0.105 0 0">
+            <joint name="RL_knee" axis="0 1 0" range="0.0000 2.6180"/>
+            <geom class="mass" type="sphere" size="0.012" pos="0.0044 0 0.0156" mass="0.016"/>
+            <geom class="collide" type="capsule" size="0.005" fromto="0.0005 0 0.0279 0.1 0 0" mass="0.0045" rgba="0.05 0.05 0.05 1"/>
+            <geom name="RL_foot" class="collide" type="sphere" pos="0.1 0 0" size="0.008" mass="0.003" rgba="0.1 0.1 0.1 1"/>
+            <site name="RL_foot" pos="0.1 0 0" size="0.011"/>
+          </body>
+        </body>
+      </body>
+      <geom class="mass" type="box" size="0.0227 0.0124 0.0159" pos="-0.0525 -0.0350 0" mass="0.055"/>
+      <body name="RR_coxa" pos="-0.0650 -0.0350 0" euler="0 0 -2.35619">
+        <joint name="RR_hip_yaw" axis="0 0 1" range="-0.7854 0.7854"/>
+        <geom class="mass" type="box" size="0.013 0.02 0.02" pos="0.022 0 0" mass="0.021"/>
+        <geom class="collide" type="box" size="0.0124 0.0159 0.0227" pos="0.04575 0 -0.0075" mass="0.055"/>
+        <body name="RR_femur" pos="0.04575 0 -0.02">
+          <joint name="RR_hip_pitch" axis="0 1 0" range="-1.5708 1.0472"/>
+          <geom class="collide" type="box" size="0.0364 0.025 0.0126" pos="0.0264 0 0" mass="0.0390"/>
+          <geom class="collide" type="box" size="0.0227 0.0159 0.0124" pos="0.0925 0 0" mass="0.055"/>
+          <body name="RR_tibia" pos="0.105 0 0">
+            <joint name="RR_knee" axis="0 1 0" range="0.0000 2.6180"/>
+            <geom class="mass" type="sphere" size="0.012" pos="0.0044 0 0.0156" mass="0.016"/>
+            <geom class="collide" type="capsule" size="0.005" fromto="0.0005 0 0.0279 0.1 0 0" mass="0.0045" rgba="0.05 0.05 0.05 1"/>
+            <geom name="RR_foot" class="collide" type="sphere" pos="0.1 0 0" size="0.008" mass="0.003" rgba="0.1 0.1 0.1 1"/>
+            <site name="RR_foot" pos="0.1 0 0" size="0.011"/>
+          </body>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <actuator>
+    <position name="FL_hip_yaw" joint="FL_hip_yaw"/>
+    <position name="FL_hip_pitch" joint="FL_hip_pitch"/>
+    <position name="FL_knee" joint="FL_knee"/>
+    <position name="FR_hip_yaw" joint="FR_hip_yaw"/>
+    <position name="FR_hip_pitch" joint="FR_hip_pitch"/>
+    <position name="FR_knee" joint="FR_knee"/>
+    <position name="RL_hip_yaw" joint="RL_hip_yaw"/>
+    <position name="RL_hip_pitch" joint="RL_hip_pitch"/>
+    <position name="RL_knee" joint="RL_knee"/>
+    <position name="RR_hip_yaw" joint="RR_hip_yaw"/>
+    <position name="RR_hip_pitch" joint="RR_hip_pitch"/>
+    <position name="RR_knee" joint="RR_knee"/>
+    <velocity class="emf" name="FL_hip_yaw_emf" joint="FL_hip_yaw"/>
+    <velocity class="emf" name="FL_hip_pitch_emf" joint="FL_hip_pitch"/>
+    <velocity class="emf" name="FL_knee_emf" joint="FL_knee"/>
+    <velocity class="emf" name="FR_hip_yaw_emf" joint="FR_hip_yaw"/>
+    <velocity class="emf" name="FR_hip_pitch_emf" joint="FR_hip_pitch"/>
+    <velocity class="emf" name="FR_knee_emf" joint="FR_knee"/>
+    <velocity class="emf" name="RL_hip_yaw_emf" joint="RL_hip_yaw"/>
+    <velocity class="emf" name="RL_hip_pitch_emf" joint="RL_hip_pitch"/>
+    <velocity class="emf" name="RL_knee_emf" joint="RL_knee"/>
+    <velocity class="emf" name="RR_hip_yaw_emf" joint="RR_hip_yaw"/>
+    <velocity class="emf" name="RR_hip_pitch_emf" joint="RR_hip_pitch"/>
+    <velocity class="emf" name="RR_knee_emf" joint="RR_knee"/>
+  </actuator>
+  <sensor>
+    <touch name="FL_touch" site="FL_foot"/>
+    <touch name="FR_touch" site="FR_foot"/>
+    <touch name="RL_touch" site="RL_foot"/>
+    <touch name="RR_touch" site="RR_foot"/>
+    <jointactuatorfrc name="FL_hip_yaw_frc" joint="FL_hip_yaw"/>
+    <jointactuatorfrc name="FL_hip_pitch_frc" joint="FL_hip_pitch"/>
+    <jointactuatorfrc name="FL_knee_frc" joint="FL_knee"/>
+    <jointactuatorfrc name="FR_hip_yaw_frc" joint="FR_hip_yaw"/>
+    <jointactuatorfrc name="FR_hip_pitch_frc" joint="FR_hip_pitch"/>
+    <jointactuatorfrc name="FR_knee_frc" joint="FR_knee"/>
+    <jointactuatorfrc name="RL_hip_yaw_frc" joint="RL_hip_yaw"/>
+    <jointactuatorfrc name="RL_hip_pitch_frc" joint="RL_hip_pitch"/>
+    <jointactuatorfrc name="RL_knee_frc" joint="RL_knee"/>
+    <jointactuatorfrc name="RR_hip_yaw_frc" joint="RR_hip_yaw"/>
+    <jointactuatorfrc name="RR_hip_pitch_frc" joint="RR_hip_pitch"/>
+    <jointactuatorfrc name="RR_knee_frc" joint="RR_knee"/>
+    <framepos name="FL_footpos" objtype="site" objname="FL_foot"/>
+    <framepos name="FR_footpos" objtype="site" objname="FR_foot"/>
+    <framepos name="RL_footpos" objtype="site" objname="RL_foot"/>
+    <framepos name="RR_footpos" objtype="site" objname="RR_foot"/>
+    <gyro name="imu_gyro" site="imu"/>
+    <accelerometer name="imu_accel" site="imu"/>
+  </sensor>
+  <keyframe>
+    <key name="stand" qpos="0 0 0.0941 1 0 0 0 0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199" ctrl="0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199 0.0000 -0.3491 1.9199 0 0 0 0 0 0 0 0 0 0 0 0"/>
+  </keyframe>
+</mujoco>

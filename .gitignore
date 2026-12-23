@@ -1,0 +1,17 @@
+# environments and caches
+.venv*/
+__pycache__/
+*.pyc
+MUJOCO_LOG.TXT
+
+# training output: large and reproducible; eval.json / train.csv of each run are kept
+sim/runs/**/policy.pt
+sim/runs/**/*.mp4
+sim/runs/logs/
+sim/runs/archive/
+
+# scratch copies used for experiments
+lab/
+
+# the original download; its contents live in cad/vendor/brackets
+*.zip
